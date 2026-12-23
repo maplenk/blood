@@ -248,6 +248,8 @@ priv fn parse_raw_args_from_depth_target(raw: [std.bytes.Bytes], depth_cap: u64,
     }
     let show: Show = Show.Run
     let layout: Layout = Layout.Spaces { width: INDENT }
+    // `-c`, `--tab` and `--indent` set one layout between them, and the last one wins.
+    let compact: bool = false
     let vars: Vec<Var> = Vec.new()
     let files: Vec<Input> = Vec.new()
     let arg_values: Vec<Value> = Vec.new()
@@ -267,9 +269,13 @@ priv fn parse_raw_args_from_depth_target(raw: [std.bytes.Bytes], depth_cap: u64,
             if show is .Run { show = Show.Version }
         } else if f == "build_configuration" {
             if show is .Run { show = Show.Build }
+        } else if f == "compact_output" {
+            compact = true
         } else if f == "tab" {
+            compact = false
             layout = Layout.Tabs
         } else if f == "indent" {
+            compact = false
             if show is .Run { layout = parse_indent(h.text ?? "")? }
         } else if f == "args_flag" { kind = .Arg }
         else if f == "jsonargs_flag" { kind = .JsonArg }
@@ -322,7 +328,7 @@ priv fn parse_raw_args_from_depth_target(raw: [std.bytes.Bytes], depth_cap: u64,
     let libraries: Vec<std.path.OsPath> = []
     for dir in r.library_path { libraries.push(module_path(dir)) }
     Cli {
-        compact: r.compact_output,
+        compact,
         // jq's -j is -r without the newline: strings leave their quotes behind too.
         raw: r.raw_output || r.join_output || r.raw_output0,
         join: r.join_output,

@@ -520,13 +520,9 @@ priv fn format_civil(c: CivilTime, fmt: str) -> str needs { QueryHost } {
     (b).to_str() ?? ""
 }
 
-/// A format argument is a generator. Each format is consumed before the
-/// generator resumes, so a later failure cannot erase an earlier answer.
-priv fn time_apply(op: Builtin, input: Value, format: Value) -> Value needs { QueryHost } fails { Fault } {
-    if op is .Strptime { return parse_time(input, format)? }
-    let name = builtin_name(op)
-    let .Str(fmt) = format else { fail runtime("${name}/1 requires a string format") }
-    let c: CivilTime = match input {
+/// The date `op` formats: seconds since the epoch, or a broken-down time.
+priv fn civil_input(op: Builtin, input: Value) -> CivilTime needs { QueryHost } fails { Fault } {
+    match input {
         .Number(n) => {
             let .Some(seconds) = f64_to_i64_checked(text_f64(n.text)) else {
                 fail runtime("error converting number of seconds since epoch to datetime")
@@ -535,11 +531,20 @@ priv fn time_apply(op: Builtin, input: Value, format: Value) -> Value needs { Qu
         },
         _ => {
             let .Some(parsed) = civil_of_array(input)? else {
-                fail runtime("${name}/1 requires parsed datetime inputs")
+                fail runtime("${builtin_name(op)}/1 requires parsed datetime inputs")
             }
             parsed
         },
     }
+}
+
+/// A format argument is a generator. Each format is consumed before the
+/// generator resumes, so a later failure cannot erase an earlier answer.
+priv fn time_apply(op: Builtin, input: Value, format: Value) -> Value needs { QueryHost } fails { Fault } {
+    if op is .Strptime { return parse_time(input, format)? }
+    let name = builtin_name(op)
+    let .Str(fmt) = format else { fail runtime("${name}/1 requires a string format") }
+    let c = civil_input(op, input)?
     let text = format_civil(c, fmt)
     if text.len == 0 { fail runtime("${name}/1: unknown system failure") }
     .Str(move text)

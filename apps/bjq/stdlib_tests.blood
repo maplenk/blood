@@ -284,8 +284,19 @@ test "civil_from_days and days_from_civil match std.time bounds and i64 extremes
     assert days_from_civil(2024, 2, 29) - days_from_civil(2024, 2, 28) == 1
     assert run_filter("-62135596800 | todate", "null", true)? == "\"0001-01-01T00:00:00Z\""
     assert run_filter("253402300799 | todate", "null", true)? == "\"9999-12-31T23:59:59Z\""
-    assert refuses("todate", "-62135596801")
-    assert refuses("todate", "253402300800")
+}
+
+test "todate takes every date strftime takes and keeps four-digit years" {
+    assert run_filter("253402300800 | todate", "null", true)? == "\"10000-01-01T00:00:00Z\""
+    assert run_filter("-62135596801 | todate", "null", true)? == "\"0000-12-31T23:59:59Z\""
+    assert run_filter("1700000000 | gmtime | todate", "null", true)? == "\"2023-11-14T22:13:20Z\""
+    assert run_filter("1700000000.9 | gmtime | todateiso8601", "null", true)? == "\"2023-11-14T22:13:20Z\""
+    assert run_filter("[2023,1,31,25,61,61,0,0] | todate", "null", true)? == "\"2023-03-04T02:02:01Z\""
+    assert run_filter("[2024,-1,0,0,0,-1,0,0] | todate", "null", true)? == "\"2023-11-29T23:59:59Z\""
+    assert run_filter("[1.9, -0.5, -1.9] | map(todate)", "null", true)?
+        == "[\"1970-01-01T00:00:01Z\",\"1970-01-01T00:00:00Z\",\"1969-12-31T23:59:59Z\"]"
+    assert run_filter("[1e18, \"x\", null, {}, [\"a\"]] | map(try todate catch .) | unique", "null", true)?
+        == "[\"error converting number of seconds since epoch to datetime\",\"strftime/1 requires parsed datetime inputs\"]"
 }
 
 test "diagnostics pass their input through while halt carries its status" {

@@ -375,11 +375,6 @@ priv fn civil_from_days(z0: i64, mut y: i64, mut m: i64, mut d: i64) {
     d = date.day.to_i64()
 }
 
-priv fn push_pad2(mut b: std.bytes.Bytes, v: i64) {
-    if v < 10i64 { b.push_byte(48u8) }
-    b.push_i64(v)
-}
-
 priv fn push_pad4(mut b: std.bytes.Bytes, v: i64) {
     if v < 1000i64 { b.push_byte(48u8) }
     if v < 100i64 { b.push_byte(48u8) }
@@ -424,35 +419,14 @@ priv fn fromdate_into(input: Value, mut out: buf<Value>) fails { Fault } {
     }
 }
 
-priv fn todate_into(input: Value, mut out: buf<Value>) fails { Fault } {
-    match input {
-        Value.Number { value } => {
-            let secs_f: f64 = text_f64(value.text);
-            if secs_f != secs_f || secs_f < -62135596800.0 || secs_f > 253402300799.0 {
-                fail runtime("the date's seconds are out of range")
-            }
-            let secs: i64 = secs_f.to_i64();
-            let days: i64 = std.i64.div_floor(secs, 86400i64);
-            let rem: i64 = std.i64.rem_floor(secs, 86400i64);
-            let y: i64 = 0i64;
-            let mo: i64 = 0i64;
-            let d: i64 = 0i64;
-            civil_from_days(days, mut y, mut mo, mut d);
-            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64);
-            push_pad4(mut b, y);
-            b.push_byte(45u8);
-            push_pad2(mut b, mo);
-            b.push_byte(45u8);
-            push_pad2(mut b, d);
-            b.push_byte(84u8);
-            push_pad2(mut b, rem / 3600i64);
-            b.push_byte(58u8);
-            push_pad2(mut b, rem % 3600i64 / 60i64);
-            b.push_byte(58u8);
-            push_pad2(mut b, rem % 60i64);
-            b.push_byte(90u8);
-            out.push(Value.Str { value: (b).to_str() ?? "" })
-        },
-        other => fail runtime("${value_noun(other)} is not a number of seconds"),
-    }
+/// `todate` is jq's `strftime("%Y-%m-%dT%H:%M:%SZ")`, so it takes seconds or a broken-down time and
+/// any year a C date holds. A broken-down time is normalized as jq's `timegm` does, so February 31
+/// is March 2. Years 0..=999 keep the four digits `fromdate` reads back.
+priv fn todate_into(input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let given = civil_input(.Strftime, input)?
+    let c = if input is .List { civil_of_seconds(civil_epoch(given))? } else { given }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64);
+    if c.y < 0i64 { b.push_i64(c.y) } else { push_pad4(mut b, c.y) }
+    b.push_str(format_civil(c, "-%m-%dT%H:%M:%SZ"));
+    out.push(Value.Str { value: (b).to_str() ?? "" })
 }

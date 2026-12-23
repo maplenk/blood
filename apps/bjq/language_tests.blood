@@ -1391,6 +1391,35 @@ test "@text @json @html @uri @csv @tsv @sh @base64 @base64d match jq's bytes" {
     assert run_filter("@uri", "\"\\u00ff\\u0100\"", true)? == "\"%C3%BF%C4%80\""
 }
 
+test "@urid decodes percent escapes and refuses what jq refuses" {
+    assert run_filter("@urid", "\"a%20b+%2B%c3%A9\"", true)? == "\"a b++é\""
+    assert run_filter("@urid", "\"\"", true)? == "\"\""
+    assert run_filter("@urid", "\"é%F0%9F%98%8Ez\"", true)? == "\"é😎z\""
+    assert run_filter("@urid", "\"a%00b\"", true)? == "\"a\\u0000b\""
+    assert run_filter("@urid", "[1]", true)? == "\"[1]\""
+    assert run_filter("@urid \"%41\\(.)\"", "\"%41\"", true)? == "\"%41A\""
+    assert run_filter("@uri | @urid", "\"a b/c?d=e&f~é%\"", true)? == "\"a b/c?d=e&f~é%\""
+    // Cut short, not hex, a lone continuation, an overlong form and a surrogate.
+    for bad in ["%", "a%4", "%4g", "%g4", "%80", "é%80", "%C0%80", "%ED%A0%80"] {
+        assert run_filter("try @urid catch .", "\"${bad}\"", true)? == "\"string (\\\"${bad}\\\") is not a valid uri encoding\""
+    }
+}
+
+test "a format string names a key wherever a quoted string does" {
+    assert run_filter("{@base64 \"k\": 3}", "null", true)? == "{\"k\":3}"
+    assert run_filter("{@base64 \"a\\(\"b\")\": 1, c: 2}", "null", true)? == "{\"aYg==\":1,\"c\":2}"
+    assert run_filter("{@base64 \"k\"}", "{\"k\":7}", true)? == "{\"k\":7}"
+    assert run_filter("{@base64 \"\\(.b)\"}", "{\"b\":\"hi\",\"aGk=\":7}", true)? == "{\"aGk=\":7}"
+    assert run_filter(". as {@base64 \"k\": $$x, @uri \"\\(\"a b\")\": $$y} | [$$x, $$y]", "{\"k\":1,\"a%20b\":2}", true)? == "[1,2]"
+    assert run_filter(".a.@text \"b\"", "{\"a\":{\"b\":7}}", true)? == "7"
+    // As in jq, an unknown name only fails once it has something to format.
+    assert run_filter("{@nope \"k\": 3}", "null", true)? == "{\"k\":3}"
+    assert refuses("{@nope \"k\\(1)\": 3}", "null")
+    assert refuses("{@base64: 3}", "null")
+    assert refuses("{@base64}", "null")
+    assert refuses("{@ \"k\": 3}", "null")
+}
+
 // @sh is jq's own shell quoting: a single quote closes, escapes and reopens the quotation, and
 // a NUL byte inside the quotes becomes a backslash and a `0` (never a raw NUL, which no shell
 // word can carry). Every other control byte is copied verbatim inside the quotes.

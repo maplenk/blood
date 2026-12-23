@@ -29,6 +29,7 @@ priv fn push_formatted(mut out: std.bytes.Bytes, kind: Formatter, v: Value) fail
             std.enc.push_percent(mut s, text_of(v), std.enc.PercentSet.Component)
             out.push_str(s)
         },
+        Formatter.Urid => push_urid(mut out, text_of(v))?,
         Formatter.Base64 => {
             let raw: Vec<u8> = std.bytes.of_str(text_of(v))
             let s: str = ""
@@ -40,6 +41,30 @@ priv fn push_formatted(mut out: std.bytes.Bytes, kind: Formatter, v: Value) fail
         Formatter.Tsv => push_row(mut out, v, true)?,
         Formatter.Sh => push_sh(mut out, v)?,
     }
+}
+
+/// `@urid`: every `%XX` becomes its byte and all else, `+` included, is copied. As in jq, a short or
+/// non-hex escape and a result that is not UTF-8 are errors.
+priv fn push_urid(mut out: std.bytes.Bytes, s: str) fails { Fault } {
+    let raw = std.bytes.Bytes.with_capacity(s.len)
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len {
+        if s.byte(i) != '%' { i = i + 1u64; continue }
+        if i > at { raw.push_str(s[at..i]) }
+        if i + 2u64 >= s.len { fail bad_uri(s) }
+        let .Some(hi) = std.enc.hex_nibble(s.byte(i + 1u64)) else { fail bad_uri(s) }
+        let .Some(lo) = std.enc.hex_nibble(s.byte(i + 2u64)) else { fail bad_uri(s) }
+        raw.push_byte(hi * 16u8 + lo)
+        i = i + 3u64
+        at = i
+    }
+    if at < s.len { raw.push_str(s[at..s.len]) }
+    out.push_str(raw.to_str() ?? fail bad_uri(s))
+}
+
+priv fn bad_uri(s: str) -> Fault {
+    runtime("${describe(Value.Str(s.clone()))} is not a valid uri encoding")
 }
 
 /// `@base64d` matching jq's decoder: stops at the first `=`, accepts unpadded input (JWTs) and

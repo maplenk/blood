@@ -35,7 +35,7 @@ lets `input` and `inputs` decide when to pull the next value.
 - **Query language:** `.`, `.field`, `."key"`, `.a.[0]`, optional `?`, `.[i]`, `.[-i]`,
   `.[a:b]` (static and dynamic slice bounds, fractional floor/ceil rounding), `.[]`, `..`,
   pipes, commas, `[...]`, `{k: e, shorthand, (expr): e}`, string interpolation and
-  `@text @json @html @uri @csv @tsv @sh @base64 @base64d` formats, `as` destructuring with
+  `@text @json @html @uri @urid @csv @tsv @sh @base64 @base64d` formats, `as` destructuring with
   `?//` alternative patterns, `reduce`, `foreach`, `label $out` / `break $out`,
   `try`/`catch`, `if`/`elif`/`else`, lexical `def name(a; $b): ...;`, `module` / `import` /
   `include` (`.jq` code and `.json` data modules with search paths and metadata), `$ENV`,

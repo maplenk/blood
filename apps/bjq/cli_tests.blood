@@ -229,9 +229,20 @@ test "--indent 0 writes zero-indentation lines, tab/indent order decides and bad
         // jq's --indent 0 is a multi-line document with no indentation -- not -c's one line.
         let (c0, o0, _) = cli_text(json, ["--indent", "0", "."])?
         assert c0 == 0u8 && o0 == "{\n\"a\": [\n1\n],\n\"b\": 2\n}\n"
-        // ... and -c is still the one-line layout.
+        // -c joins the same last-one-wins order, before or after either flag.
+        let one_line: str = "{\"a\":[1],\"b\":2}\n"
         let (cc, oc, _) = cli_text(json, ["-c", "--indent", "0", "."])?
-        assert cc == 0u8 && oc == "{\"a\":[1],\"b\":2}\n"
+        assert cc == 0u8 && oc == o0
+        let (_, ct, _) = cli_text("[1]", ["--compact-output", "--tab", "."])?
+        assert ct == "[\n\t1\n]\n"
+        let (_, bundled, _) = cli_text("[1]", ["-rc", "--indent", "1", "."])?
+        assert bundled == "[\n 1\n]\n"
+        let (_, tc, _) = cli_text(json, ["--tab", "-c", "."])?
+        assert tc == one_line
+        let (_, ic, _) = cli_text(json, ["--indent", "4", "-c", "."])?
+        assert ic == one_line
+        let (_, alone, _) = cli_text(json, ["-c", "."])?
+        assert alone == one_line
         let (c4, o4, _) = cli_text(json, ["--indent", "4", "."])?
         assert c4 == 0u8 && o4 == "{\n    \"a\": [\n        1\n    ],\n    \"b\": 2\n}\n"
         // The last of --tab/--indent wins, in either order.

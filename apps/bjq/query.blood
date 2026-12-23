@@ -200,7 +200,7 @@ priv enum AssignOp { Set, Update, Add, Sub, Mul, Div, Mod, Alt }
 
 /// The `@name` formatters.
 @derive(Copy)
-priv enum Formatter { Text, Json, Html, Uri, Csv, Tsv, Sh, Base64, Base64d }
+priv enum Formatter { Text, Json, Html, Uri, Urid, Csv, Tsv, Sh, Base64, Base64d }
 
 @derive(Copy)
 priv enum BinOp { Add, Sub, Mul, Div, Mod, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Alt }

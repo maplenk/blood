@@ -70,8 +70,8 @@ priv fn parse_pattern(mut p: Parser, mut names: Vec<Binding>) -> Pattern fails {
             p.skip()
             p.expect(')')?;
             .Expr { node }
-        } else if p.peek() == '"' {
-            match p.parse_string(.None)? {
+        } else if p.at_string() {
+            match parse_name_string(mut p)? {
                 .Plain { text } => .Name { text },
                 .Interp { node } => .Expr { node },
             }
@@ -97,10 +97,10 @@ priv fn parse_field_on(mut p: Parser, base: NodeId) -> NodeId fails { Fault } {
     if is_space(c) || c == '#' {
         p.skip()
         if p.peek() == '[' { return base }
-        if p.peek() != '"' { fail unexpected(p, ", expecting FORMAT or QQSTRING_START or '['") }
+        if !p.at_string() { fail unexpected(p, ", expecting FORMAT or QQSTRING_START or '['") }
     }
-    if p.peek() == '"' {
-        match p.parse_string(Option.None)? {
+    if p.at_string() {
+        match parse_name_string(mut p)? {
             ParsedStr.Plain { text } => {
                 let optional: bool = p.eat_opt_q()
                 let seg: NodeId = p.add(Node.Field { name: text, optional })
@@ -415,12 +415,30 @@ priv fn formatter_named(w: str) -> Option<Formatter> {
         else if w == "json" { .Some(Formatter.Json) }
         else if w == "html" { .Some(Formatter.Html) }
         else if w == "uri" { .Some(Formatter.Uri) }
+        else if w == "urid" { .Some(Formatter.Urid) }
         else if w == "csv" { .Some(Formatter.Csv) }
         else if w == "tsv" { .Some(Formatter.Tsv) }
         else if w == "sh" { .Some(Formatter.Sh) }
         else if w == "base64" { .Some(Formatter.Base64) }
         else if w == "base64d" { .Some(Formatter.Base64d) }
         else { .None }
+}
+
+/// A string token as jq's grammar has it: `"..."` or `@name "..."`.
+priv fn Parser.at_string(p: Parser) -> bool {
+    p.peek() == '"' || (p.peek() == '@' && is_word_char(p.peek_at(1)))
+}
+
+/// The string token under `at_string` where a name is expected (an object or pattern key, or
+/// `.a.@text "b"`). A format there must be followed by its string.
+priv fn parse_name_string(mut p: Parser) -> ParsedStr fails { Fault } {
+    if p.peek() == '"' { return p.parse_string(.None)? }
+    p.at += 1
+    let name = p.word().clone()
+    p.skip()
+    if p.peek() != '"' { fail unexpected(p, ", expecting QQSTRING_START") }
+    let format = p.add(Node.Literal { value: .Str(move name) })
+    p.parse_string(.Some(format))?
 }
 
 priv fn parse_format(mut p: Parser) -> NodeId fails { Fault } {
@@ -557,8 +575,8 @@ priv fn parse_object(mut p: Parser) -> NodeId fails { Fault } {
             } else {
                 entries.push(Entry { key: Key.Name { text: name }, value: var_node })
             }
-        } else if c == '"' {
-            match p.parse_string(Option.None)? {
+        } else if p.at_string() {
+            match parse_name_string(mut p)? {
                 ParsedStr.Plain { text: name } => {
                     p.skip()
                     if p.eat(58u8) {

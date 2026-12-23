@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **`@urid`:** decodes `%XX` escapes. A malformed escape or a result that is not UTF-8 is an error.
+- **Format strings as names:** `{@base64 "k": 1}`, `. as {@uri "k": $x}` and `.a.@text "b"` parse
+  wherever a quoted string does.
+- **`todate`:** takes broken-down times (`gmtime | todate`) and years outside 1..9999.
+- **`-c`, `--tab`, `--indent`:** the last one given wins, so `-c --tab` indents. `-c` used to win
+  from any position.
 - **`@sh`:** a NUL byte inside a quoted word is spelled `\0`, jq 1.8.2's own escape, so no
   shell word is silently truncated at it; a `'` still closes, escapes and reopens the
   quotation, and every other control byte (0x01..0x1f) stays as written inside the quotes.
