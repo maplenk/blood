@@ -89,6 +89,8 @@ priv fn eval_stage_limited_at(
     match ast.nodes[id.raw] {
         Node.Recurse => recurse_limited(mut ast, .None, .None, v, conts, at, stop, mut sink)?,
         Node.Regex => product_stage(mut ast, id, v, conts, at, stop, mut sink)?,
+        Node.DynIndex { .. } | Node.DynSlice { .. } => dynamic_limited(mut ast, id, v, conts, at, stop, mut sink)?,
+        Node.Reduce { init, .. } => reduce_stream_limited(mut ast, id, init, v, conts, at, stop, mut sink)?,
         Node.Pipe { .. } => eval_pipe_node_limited(mut ast, id, conts, at, v, stop, mut sink)?,
         Node.Comma { .. } => {
             let parts = comma_parts(ast, id)
@@ -218,6 +220,11 @@ priv fn eval_stage_limited_at(
                 Builtin.Repeat => repeat_limited(mut ast, a, v, conts, at, stop, mut sink)?,
                 Builtin.Combinations => combinations_by_limited(mut ast, a, v, conts, at, stop, mut sink)?,
                 Builtin.Recurse => recurse_limited(mut ast, Option.Some(a), Option.None, v, conts, at, stop, mut sink)?,
+                Builtin.Walk => if multiple(ast.flow, a) {
+                    walk_limited(mut ast, id, a, v, conts, at, stop, mut sink)?
+                } else {
+                    forward_whole(mut ast, id, conts, at, v, stop, mut sink)?
+                },
                 Builtin.Any | Builtin.All => {
                     let all_items: bool = op is Builtin.All
                     let mode: ProbeMode = if all_items { ProbeMode.Falsey } else { ProbeMode.Truthy }
@@ -284,14 +291,15 @@ priv fn eval_stage_limited_at(
                     { let out_v: Value = Value.Bool { value: found }; eval_pipe_owned_limited(mut ast, conts, at, move out_v, stop, mut sink)? }
                 }
             },
+            Builtin.JoinIndex => join_stream_limited(mut ast, id, a, b, Option.None, Option.None, v, conts, at, stop, mut sink)?,
             _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,
         },
         Node.Call3 { op, a, b, c } => match op {
-            Builtin.JoinIndex => join_stream_limited(mut ast, a, b, c, Option.None, v, conts, at, stop, mut sink)?,
+            Builtin.JoinIndex => join_stream_limited(mut ast, id, a, b, Option.Some(c), Option.None, v, conts, at, stop, mut sink)?,
             _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,
         },
         Node.Call4 { op, a, b, c, d } => match op {
-            Builtin.JoinIndex => join_stream_limited(mut ast, a, b, c, Option.Some(d), v, conts, at, stop, mut sink)?,
+            Builtin.JoinIndex => join_stream_limited(mut ast, id, a, b, Option.Some(c), Option.Some(d), v, conts, at, stop, mut sink)?,
             _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,
         },
         _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,

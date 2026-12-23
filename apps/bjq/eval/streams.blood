@@ -1,14 +1,65 @@
 /// Streamed `JOIN`, `as`, `foreach`, fold, iteration, and `select` handlers for `eval.blood`.
 namespace bjq;
 
-/// Streams `JOIN($idx; stream; idx_expr)` (and the four-argument form): jq's own definition is
-/// `stream | [., $idx[idx_expr]]`, so every row's pair is written before the next row runs and a
-/// fault keeps the rows already written. The index filter is evaluated once, before the stream.
+/// Runs one index object for streamed 2-, 3-, or 4-argument `JOIN`.
+priv fn run_join_index_limited(
+    mut ast: Ast,
+    b: NodeId,
+    c: Option<NodeId>,
+    d: Option<NodeId>,
+    input: Value,
+    move index: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if sink_reached(sink, stop) {
+        drop_value_iter(move index)
+        return
+    }
+    match c {
+        Option.Some(ie) => {
+            let slot: u64 = ast.binds.len()
+            ast.binds.push(move index)
+            let inner: Vec<Cont> = conts_prefix(Cont { id: NodeId { raw: 0u64 }, env: ast.cur, kind: ContKind.JoinRow { slot, idx_expr: ie, join_expr: d } }, conts, at)
+            let failed: Option<Fault> = try {
+                eval_stage_limited(mut ast, b, inner, 0u64, input, stop, mut sink)?
+                Option.None
+            } catch {
+                Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
+            }
+            truncate_vec_values_iter(mut ast.binds, slot)
+            if failed is Option.Some(err) { fail err }
+        },
+        Option.None => {
+            let rows: buf<Value> = std.buf.new<Value>()
+            let pairs: buf<Value> = std.buf.new<Value>()
+            defer { drain_buf_iter(mut rows) }
+            try {
+                iterate_into(input, false, 0u64, mut rows)?
+                for r in 0..rows.len() {
+                    join_pair_into(mut ast, index, b, rows.get(r), mut pairs)?
+                }
+            } catch {
+                err => { drain_buf_iter(mut pairs); drop_value_iter(move index); fail err },
+            }
+            drop_value_iter(move index)
+            let out_v = guard_container_depth(mut ast, list_of(move pairs), 1)?
+            eval_pipe_owned_limited(mut ast, conts, at, move out_v, stop, mut sink)?
+        },
+    }
+}
+
+/// Streams `JOIN($idx; idx_expr)`, `JOIN($idx; stream; idx_expr)`, and the four-argument form:
+/// jq's own definition is `stream | [., $idx[idx_expr]]`, so every row's pair is written before
+/// the next row runs and a fault keeps the rows already written.
 priv fn join_stream_limited(
     mut ast: Ast,
+    call_id: NodeId,
     a: NodeId,
     b: NodeId,
-    c: NodeId,
+    c: Option<NodeId>,
     d: Option<NodeId>,
     input: Value,
     conts: Vec<Cont>,
@@ -16,21 +67,23 @@ priv fn join_stream_limited(
     stop: Option<u64>,
     mut sink: EvalSink,
 ) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if multiple(ast.flow, a) {
+        let in_slot: u64 = ast.binds.len()
+        ast.binds.push(clone_value(input))
+        defer { truncate_vec_values_iter(mut ast.binds, in_slot) }
+        let next: Vec<Cont> = conts_prefix(
+            Cont { id: call_id, env: ast.cur, kind: ContKind.JoinIdx { in_slot } },
+            conts, at,
+        )
+        eval_stage_limited(mut ast, a, next, 0u64, input, stop, mut sink)?
+        return
+    }
     let indexes: buf<Value> = std.buf.new<Value>()
+    defer { drain_buf_iter(mut indexes) }
     eval_into(mut ast, a, input, mut indexes)?
     for i in 0..indexes.len() {
         if sink_reached(sink, stop) { return }
-        let slot: u64 = ast.binds.len()
-        ast.binds.push(clone_value(indexes.get(i)))
-        let inner: Vec<Cont> = conts_prefix(Cont { id: NodeId { raw: 0u64 }, env: ast.cur, kind: ContKind.JoinRow { slot, idx_expr: c, join_expr: d } }, conts, at)
-        let failed: Option<Fault> = try {
-            eval_stage_limited(mut ast, b, inner, 0u64, input, stop, mut sink)?
-            Option.None
-        } catch {
-            Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
-        }
-        truncate_vec_values_iter(mut ast.binds, slot)
-        if failed is Option.Some(err) { fail err }
+        run_join_index_limited(mut ast, b, c, d, input, clone_value(indexes.get(i)), conts, at, stop, mut sink)?
     }
 }
 
@@ -60,13 +113,8 @@ priv fn run_join_row(
     let joined: Value = guard_container_depth(mut ast, list_of(move pair), 1)?
     match join_expr {
         Option.Some(j) => {
-            let made: buf<Value> = std.buf.new<Value>()
-            eval_into(mut ast, j, joined, mut made)?
-            for m in 0..made.len() {
-                if sink_reached(sink, stop) { return }
-                let row_v: Value = clone_value(made.get(m))
-                eval_pipe_owned_limited(mut ast, conts, at, move row_v, stop, mut sink)?
-            }
+            defer { drop_value_iter(move joined) }
+            eval_stage_limited(mut ast, j, conts, at, joined, stop, mut sink)?
         },
         Option.None => if !sink_reached(sink, stop) {
             eval_pipe_owned_limited(mut ast, conts, at, move joined, stop, mut sink)?
@@ -128,6 +176,187 @@ priv fn run_bind_limited(
     if failed is .Some(err) { fail err }
 }
 
+priv enum PatWork {
+    Pat { pat: Pattern, val: Value },
+    Arr { parts: Vec<Pattern>, idx: u64, val: Value },
+    Obj { fields: Vec<PatField>, idx: u64, val: Value },
+}
+
+priv struct PatState {
+    priv work: Vec<PatWork>,
+    priv env: Vec<Value>,
+    priv width: u64,
+    priv cont_env: u64,
+    priv body: NodeId,
+    priv input: Value,
+    priv obj_val: Value,
+    priv field_pat: Pattern,
+}
+
+priv fn advance_pat_work_limited(
+    mut ast: Ast,
+    move work_in: Vec<PatWork>,
+    move env_in: Vec<Value>,
+    width: u64,
+    cont_env: u64,
+    body: NodeId,
+    input: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let work: Vec<PatWork> = move work_in
+    let env: Vec<Value> = move env_in
+    loop {
+        if sink_reached(sink, stop) { return }
+        if work.len() == 0u64 {
+            if env.len() < width {
+                env.reserve(width - env.len())
+                while env.len() < width { env.push(.Null) }
+            }
+            let prev = ast.cur
+            let frame = push_frame(mut ast, cont_env, move env, [])
+            defer { pop_frame(mut ast, frame, prev) }
+            eval_stage_limited(mut ast, body, conts, at, input, stop, mut sink)?
+            return
+        }
+        let item = work.items.pop()
+        match move item {
+            .Pat { pat, val } => match pat {
+                .Var { slot } => {
+                    bind_cell(mut env, slot, val)
+                    drop_value_iter(move val)
+                },
+                .Array { parts } => if parts.len() > 0u64 {
+                    work.push(.Arr { parts, idx: 0u64, val: move val })
+                } else {
+                    drop_value_iter(move val)
+                },
+                .Object { fields } => if fields.len() > 0u64 {
+                    work.push(.Obj { fields, idx: 0u64, val: move val })
+                } else {
+                    drop_value_iter(move val)
+                },
+                .Choice { .. } => {
+                    drop_value_iter(move val)
+                    fail runtime("a pattern alternative must be outermost")
+                },
+            },
+            .Arr { parts, idx, val } => {
+                let got = std.buf.new<Value>()
+                defer { drain_buf_iter(mut got) }
+                try { index_into(val, idx.to_i64(), false, mut got)? } catch {
+                    err => { drop_value_iter(move val); fail err },
+                }
+                let next_pat = parts[idx].clone()
+                if idx + 1u64 < parts.len() {
+                    work.push(.Arr { parts, idx: idx + 1u64, val: move val })
+                } else {
+                    drop_value_iter(move val)
+                }
+                work.push(.Pat { pat: next_pat, val: got.pop() })
+            },
+            .Obj { fields, idx, val } => {
+                let f = fields[idx].clone()
+                match f.key {
+                    .Name { text } => {
+                        let got = std.buf.new<Value>()
+                        defer { drain_buf_iter(mut got) }
+                        try { field_into(val, text, false, mut got)? } catch {
+                            err => { drop_value_iter(move val); fail err },
+                        }
+                        if idx + 1u64 < fields.len() {
+                            work.push(.Obj { fields, idx: idx + 1u64, val: move val })
+                        } else {
+                            drop_value_iter(move val)
+                        }
+                        work.push(.Pat { pat: f.pat, val: got.pop() })
+                    },
+                    .Expr { node } => {
+                        if !multiple(ast.flow, node) {
+                            let keys = std.buf.new<Value>()
+                            let got = std.buf.new<Value>()
+                            defer { drain_buf_iter(mut keys); drain_buf_iter(mut got) }
+                            try {
+                                eval_into(mut ast, node, val, mut keys)?
+                                if keys.len() == 0u64 {
+                                    drop_value_iter(move val)
+                                    return
+                                }
+                                dyn_index_into(val, keys.get(0u64), false, mut got)?
+                            } catch {
+                                err => { drop_value_iter(move val); fail err },
+                            }
+                            if idx + 1u64 < fields.len() {
+                                work.push(.Obj { fields, idx: idx + 1u64, val: move val })
+                            } else {
+                                drop_value_iter(move val)
+                            }
+                            work.push(.Pat { pat: f.pat, val: got.pop() })
+                        } else {
+                            if ast.products >= ast.max_depth {
+                                drop_value_iter(move val)
+                                fail runtime("recursion limit exceeded")
+                            }
+                            ast.products += 1u64
+                            let obj_for_key = clone_value(val)
+                            if idx + 1u64 < fields.len() {
+                                work.push(.Obj { fields, idx: idx + 1u64, val: move val })
+                            } else {
+                                drop_value_iter(move val)
+                            }
+                            let slot = ast.pat_states.len()
+                            ast.pat_states.push(PatState {
+                                work: move work,
+                                env: move env,
+                                width,
+                                cont_env,
+                                body,
+                                input: clone_value(input),
+                                obj_val: clone_value(obj_for_key),
+                                field_pat: f.pat,
+                            })
+                            defer {
+                                ast.pat_states.truncate(slot)
+                                ast.products -= 1u64
+                                drop_value_iter(move obj_for_key)
+                            }
+                            let next = conts_prefix(Cont { id: node, env: cont_env, kind: .PatKey { slot } }, conts, at)
+                            eval_stage_limited(mut ast, node, next, 0u64, obj_for_key, stop, mut sink)?
+                            return
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn run_pat_key_limited(
+    mut ast: Ast,
+    slot: u64,
+    key: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let got = std.buf.new<Value>()
+    defer { drain_buf_iter(mut got) }
+    dyn_index_into(ast.pat_states[slot].obj_val, key, false, mut got)?
+    let work = ast.pat_states[slot].work.clone()
+    let env = ast.pat_states[slot].env.clone()
+    let width = ast.pat_states[slot].width
+    let cont_env = ast.pat_states[slot].cont_env
+    let body = ast.pat_states[slot].body
+    let input = clone_value(ast.pat_states[slot].input)
+    let fpat = ast.pat_states[slot].field_pat.clone()
+    work.push(.Pat { pat: fpat, val: got.pop() })
+    defer { drop_value_iter(move input) }
+    advance_pat_work_limited(mut ast, move work, move env, width, cont_env, body, input, conts, at, stop, mut sink)?
+}
+
 priv fn run_bind_body_limited(
     mut ast: Ast, cont: Cont, pattern: Pattern, body: NodeId, conts: Vec<Cont>, at: u64,
     input: Value, item: Value, stop: Option<u64>, mut sink: EvalSink,
@@ -141,17 +370,27 @@ priv fn run_bind_body_limited(
         return
     }
     let count = pattern_count(pattern)
+    let multi = pattern_multiple(ast.flow, pattern)
     for i in 0..count {
         // `?//` retries even if the *body* raised the fault. Values it
         // already emitted remain in the sink. An empty result is success.
         let saved_try_esc = ast.try_escape
         let failed: Option<Fault> = try {
-            let rows = pattern_rows(mut ast, pattern, item, i)?
-            while rows.len() != 0 && !sink_reached(sink, stop) {
-                let prev = ast.cur
-                let frame = push_frame(mut ast, cont.env, rows.items.pop(), [])
-                defer { pop_frame(mut ast, frame, prev) }
-                eval_stage_limited(mut ast, body, conts, at, input, stop, mut sink)?
+            if multi {
+                let (arm, width) = match pattern {
+                    .Choice { arms, width: w } => (arms[i].clone(), w),
+                    _ => (pattern.clone(), 0u64),
+                }
+                let work: Vec<PatWork> = [.Pat { pat: arm, val: clone_value(item) }]
+                advance_pat_work_limited(mut ast, move work, [], width, cont.env, body, input, conts, at, stop, mut sink)?
+            } else {
+                let rows = pattern_rows(mut ast, pattern, item, i)?
+                while rows.len() != 0 && !sink_reached(sink, stop) {
+                    let prev = ast.cur
+                    let frame = push_frame(mut ast, cont.env, rows.items.pop(), [])
+                    defer { pop_frame(mut ast, frame, prev) }
+                    eval_stage_limited(mut ast, body, conts, at, input, stop, mut sink)?
+                }
             }
             .None
         } catch { err => .Some(err) }
@@ -159,6 +398,50 @@ priv fn run_bind_body_limited(
         retry_pattern(mut ast, err, i, count)?
         ast.try_escape = saved_try_esc
     }
+}
+
+priv fn foreach_one_init_limited(
+    mut ast: Ast,
+    id: NodeId,
+    expr: NodeId,
+    v: Value,
+    move initial: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if sink_reached(sink, stop) {
+        drop_value_iter(move initial)
+        return
+    }
+    let fold = begin_fold(mut ast, move initial)?
+    let inner: Vec<Cont> = conts_prefix(Cont { id, env: ast.cur, kind: ContKind.Foreach { fold } }, conts, at)
+    let failed: Option<Fault> = try {
+        eval_stage_limited(mut ast, expr, inner, 0u64, v, stop, mut sink)?
+        Option.None
+    } catch {
+        Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
+    }
+    let tail_err: Option<Fault> = if failed is Option.None {
+        try {
+            if ast.folds[fold].acc_ub >= MAX_TREE_DEPTH {
+                let end_v = check_owned_depth(Fold.take_value(mut ast.folds[fold]), MAX_TREE_DEPTH)?
+                drop_value_iter(move end_v)
+            } else {
+                Fold.drain_iter(mut ast.folds[fold])
+            }
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+    } else {
+        Fold.drain_iter(mut ast.folds[fold])
+        Option.None
+    }
+    ast.folds.truncate(fold)
+    if failed is Option.Some(err) { fail err }
+    if tail_err is Option.Some(err) { fail err }
 }
 
 /// `foreach EXPR as PATTERN (INIT; UPDATE; EXTRACT)` streamed: each init value starts one pass,
@@ -176,37 +459,20 @@ priv fn foreach_stream_limited(
     match ast.nodes[id.raw] {
         Node.Foreach { expr, init, update, .. } => {
             let _ = update
+            if multiple(ast.flow, init) {
+                let slot = ast.binds.len()
+                ast.binds.push(clone_value(v))
+                defer { truncate_vec_values_iter(mut ast.binds, slot) }
+                let next = conts_prefix(Cont { id, env: ast.cur, kind: ContKind.ForeachInit { slot } }, conts, at)
+                eval_stage_limited(mut ast, init, next, 0u64, v, stop, mut sink)?
+                return
+            }
             let inits: buf<Value> = std.buf.new<Value>()
+            defer { drain_buf_iter(mut inits) }
             eval_into(mut ast, init, v, mut inits)?
             for si in 0..inits.len() {
                 if sink_reached(sink, stop) { return }
-                let fold = begin_fold(mut ast, clone_value(inits.get(si)))?
-                let inner: Vec<Cont> = conts_prefix(Cont { id, env: ast.cur, kind: ContKind.Foreach { fold } }, conts, at)
-                let failed: Option<Fault> = try {
-                    eval_stage_limited(mut ast, expr, inner, 0u64, v, stop, mut sink)?
-                    Option.None
-                } catch {
-                    Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
-                }
-                let tail_err: Option<Fault> = if failed is Option.None {
-                    try {
-                        if ast.folds[fold].acc_ub >= MAX_TREE_DEPTH {
-                            let end_v = check_owned_depth(Fold.take_value(mut ast.folds[fold]), MAX_TREE_DEPTH)?
-                            drop_value_iter(move end_v)
-                        } else {
-                            Fold.drain_iter(mut ast.folds[fold])
-                        }
-                        Option.None
-                    } catch {
-                        err => Option.Some(err),
-                    }
-                } else {
-                    Fold.drain_iter(mut ast.folds[fold])
-                    Option.None
-                }
-                ast.folds.truncate(fold)
-                if failed is Option.Some(err) { fail err }
-                if tail_err is Option.Some(err) { fail err }
+                foreach_one_init_limited(mut ast, id, expr, v, clone_value(inits.get(si)), conts, at, stop, mut sink)?
             }
         },
         _ => fail runtime("internal: a foreach stage is not a foreach"),
@@ -288,6 +554,35 @@ priv fn fold_updates(mut ast: Ast, fold: u64, update: NodeId) -> (buf<Value>, u6
     (move updates, ext_ub, updates_ub)
 }
 
+priv fn run_foreach_extract_limited(
+    mut ast: Ast,
+    fold: u64,
+    extract: Option<NodeId>,
+    move u: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let val = if ast.max_depth_ub >= MAX_TREE_DEPTH {
+        check_owned_depth(move u, MAX_TREE_DEPTH)?
+    } else {
+        move u
+    }
+    let failed: Option<Fault> = try {
+        match extract {
+            Option.Some(node) => eval_stage_limited(mut ast, node, conts, at, val, stop, mut sink)?,
+            Option.None => eval_pipe_limited(mut ast, conts, at, val, stop, mut sink)?,
+        }
+        Option.None
+    } catch { err => Option.Some(err) }
+    let prev = Fold.take_value(mut ast.folds[fold])
+    drop_value_iter(move prev)
+    ast.folds[fold].acc_ub = ast.max_depth_ub
+    Fold.put_value(mut ast.folds[fold], move val)
+    if failed is Option.Some(err) { fail err }
+}
+
 priv fn run_fold_value(
     mut ast: Ast,
     fold: u64,
@@ -298,6 +593,16 @@ priv fn run_fold_value(
     stop: Option<u64>,
     mut sink: EvalSink,
 ) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if multiple(ast.flow, update) {
+        let acc_ub: u64 = ast.folds[fold].acc_ub
+        if acc_ub > ast.max_depth_ub { ast.max_depth_ub = acc_ub }
+        let value: Value = Fold.take_value(mut ast.folds[fold])
+        Fold.put_value(mut ast.folds[fold], Value.Null)
+        defer { drop_value_iter(move value) }
+        let next = conts_prefix(Cont { id: update, env: ast.cur, kind: ContKind.ForeachExtract { fold, extract } }, conts, at)
+        eval_stage_limited(mut ast, update, next, 0u64, value, stop, mut sink)?
+        return
+    }
     let sink_before: u64 = if sink.mode is .Collect { sink.items.len() } else { 0 }
     let (updates, ext_ub, updates_ub) = fold_updates(mut ast, fold, update)?
     for u in 0..updates.len() {

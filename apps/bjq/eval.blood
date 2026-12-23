@@ -538,6 +538,10 @@ priv fn eval_if_into(mut ast: Ast, start: NodeId, input: Value, mut out: buf<Val
         let last: u64 = stack.len() - 1u64;
         let cur: NodeId = stack[last];
         stack.truncate(last);
+        if ast.flow[cur.raw] is .Product {
+            eval_limited_buf(mut ast, cur, input, .None, mut out)?;
+            continue
+        }
         match ast.nodes[cur.raw] {
             Node.If { cond, then, els } => {
                 let conds: buf<Value> = std.buf.new<Value>();
@@ -568,6 +572,10 @@ priv fn eval_into(mut ast: Ast, id: NodeId, input: Value, mut out: buf<Value>) n
         Node.Field { name, optional } => field_into(input, name, optional, mut out)?,
         Node.Index { index, optional } => index_into(input, index, optional, mut out)?,
         Node.Slice { from, to, optional } => slice_into(input, from, to, optional, mut out)?,
+        Node.DynIndex { .. } | Node.DynSlice { .. } if multiple(ast.flow, id) => {
+            eval_limited_buf(mut ast, id, input, .None, mut out)?;
+            return
+        },
         Node.DynIndex { target, key, optional } if ast.nodes[target.raw] is Node.Identity => {
             if ast.nodes[key.raw] is Node.EnvVar { levels, slot } {
                 let fr = frame_at(ast, levels)
@@ -648,11 +656,19 @@ priv fn eval_into(mut ast: Ast, id: NodeId, input: Value, mut out: buf<Value>) n
         Node.CallUser { func, holder, args } => eval_user_call(mut ast, id, func, holder, args, input, mut out)?,
         Node.CallParam { holder, slot, .. } => eval_call_param(mut ast, holder, slot, input, mut out)?,
         Node.Bind { .. } => eval_limited_buf(mut ast, id, input, .None, mut out)?,
-        Node.Reduce { .. } => eval_reduce_into(mut ast, id, input, mut out)?,
+        Node.Reduce { .. } => if multiple(ast.flow, id) {
+            eval_limited_buf(mut ast, id, input, .None, mut out)?
+        } else {
+            eval_reduce_into(mut ast, id, input, mut out)?
+        },
         Node.Foreach { .. } => eval_limited_buf(mut ast, id, input, .None, mut out)?,
         Node.Assign { path, op, rhs } => eval_assign_into(mut ast, path, op, rhs, input, mut out)?,
         Node.Del { path } => eval_del_into(mut ast, path, input, mut out)?,
         Node.Try { body, handler } => {
+            if multiple(ast.flow, id) {
+                eval_limited_buf(mut ast, id, input, .None, mut out)?;
+                return
+            }
             let caught: Option<str> = try {
                 eval_into(mut ast, body, input, mut out)?;
                 .None
@@ -665,11 +681,13 @@ priv fn eval_into(mut ast: Ast, id: NodeId, input: Value, mut out: buf<Value>) n
                 // none, and `catch` then sees jq's message string.
                 let payload: Option<Value> = take_error_value(mut ast);
                 if handler is .Some(h) {
-                    let arg: Value = match payload {
-                        Option.Some(v) => v,
+                    let arg: Value = match move payload {
+                        Option.Some(v) => move v,
                         Option.None => Value.Str { value: err_msg },
                     };
                     eval_into(mut ast, h, arg, mut out)?
+                } else if move payload is Option.Some(v) {
+                    drop_value_iter(move v)
                 }
             }
         },
@@ -677,6 +695,9 @@ priv fn eval_into(mut ast: Ast, id: NodeId, input: Value, mut out: buf<Value>) n
         Node.Object { entries } => object_into(mut ast, entries, input, mut out)?,
         Node.Regex => eval_limited_buf(mut ast, id, input, .None, mut out)?,
         Node.Call { op, arg } => builtin_into(mut ast, op, arg, input, mut out)?,
+        Node.Call2 { op: Builtin.JoinIndex, .. }
+            | Node.Call3 { op: Builtin.JoinIndex, .. }
+            | Node.Call4 { op: Builtin.JoinIndex, .. } => eval_limited_buf(mut ast, id, input, .None, mut out)?,
         Node.Call2 { op, a, b } => builtin2_into(mut ast, op, a, b, input, mut out)?,
         Node.Call3 { op, a, b, c } => builtin3_into(mut ast, op, a, b, c, input, mut out)?,
         Node.Call4 { op, a, b, c, d } => builtin4_into(mut ast, op, a, b, c, d, input, mut out)?,

@@ -403,6 +403,51 @@ priv fn bind_pattern(
     }
 }
 
+priv fn reduce_one_init(
+    mut ast: Ast,
+    id: NodeId,
+    expr: NodeId,
+    input: Value,
+    move initial: Value,
+) -> Value needs { QueryHost } fails { Fault } {
+    let slot = begin_fold(mut ast, move initial)?
+    defer { ast.folds.truncate(slot) }
+    let conts: Vec<Cont> = [Cont { id, env: ast.cur, kind: .Reduce { fold: slot } }]
+    let sink = sink_buf(std.buf.new<Value>())
+    let failed: Option<Fault> = provide { DiscardStdio } {
+        try {
+            eval_stage_limited(mut ast, expr, conts, 0, input, .None, mut sink)?;
+            .None
+        } catch { err => .Some(err) }
+    }
+    if failed is .Some(err) {
+        Fold.drain_iter(mut ast.folds[slot])
+        fail err
+    }
+    end_fold(mut ast, slot)?
+}
+
+priv fn reduce_stream_limited(
+    mut ast: Ast,
+    id: NodeId,
+    init: NodeId,
+    v: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if !multiple(ast.flow, init) {
+        forward_whole(mut ast, id, conts, at, v, stop, mut sink)?
+        return
+    }
+    let slot = ast.binds.len()
+    ast.binds.push(clone_value(v))
+    defer { truncate_vec_values_iter(mut ast.binds, slot) }
+    let next = conts_prefix(Cont { id, env: ast.cur, kind: .ReduceInit { slot } }, conts, at)
+    eval_stage_limited(mut ast, init, next, 0, v, stop, mut sink)?
+}
+
 /// `reduce` consumes its generator once per initial value. Only the carried state
 /// survives a step: even a generated range never becomes an intermediate array.
 priv fn eval_reduce_into(
@@ -415,21 +460,7 @@ priv fn eval_reduce_into(
     let inits = std.buf.new<Value>()
     eval_into(mut ast, init, input, mut inits)?
     for i in 0..inits.len() {
-        let slot = begin_fold(mut ast, clone_value(inits.get(i)))?
-        defer { ast.folds.truncate(slot) }
-        let conts: Vec<Cont> = [Cont { id, env: ast.cur, kind: .Reduce { fold: slot } }]
-        let sink = sink_buf(std.buf.new<Value>())
-        let failed: Option<Fault> = provide { DiscardStdio } {
-            try {
-                eval_stage_limited(mut ast, expr, conts, 0, input, .None, mut sink)?;
-                .None
-            } catch { err => .Some(err) }
-        }
-        if failed is .Some(err) {
-            Fold.drain_iter(mut ast.folds[slot])
-            fail err
-        }
-        out.push(end_fold(mut ast, slot)?)
+        out.push(reduce_one_init(mut ast, id, expr, input, clone_value(inits.get(i)))?)
     }
 }
 

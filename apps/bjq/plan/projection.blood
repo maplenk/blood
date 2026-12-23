@@ -14,6 +14,483 @@ priv struct Selection {
     priv rev: Vec<Projection>,
 }
 
+@derive(Copy)
+priv enum ProjKind { Key, SliceStart, SliceEnd, Apply }
+
+priv struct ProjState {
+    priv rev: Vec<Projection>,
+    priv next: NodeId,
+    priv to: Option<NodeId>,
+    priv start_slot: u64,
+    priv optional: bool,
+    priv input_slot: u64,
+}
+
+priv struct ProjBranch {
+    priv at: u64,
+    priv value: Value,
+}
+
+priv enum SelWork {
+    Chain(Selection),
+    Fault(Fault),
+}
+
+priv fn dynamic_peel_iter_limited(
+    mut ast: Ast,
+    start_target: NodeId,
+    move start_rev: Vec<Projection>,
+    input_slot: u64,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let pending: buf<SelWork> = std.buf.one(SelWork.Chain(Selection { target: start_target, rev: move start_rev }))
+    while pending.len() > 0u64 {
+        if sink_reached(sink, stop) { return }
+        let work = pending.pop()
+        match move work {
+            .Fault(err) => fail err,
+            .Chain(current) => {
+                let target = current.target
+                let rev = move current.rev
+                let complete = true
+                loop {
+                    if sink_reached(sink, stop) { return }
+                    match ast.nodes[target.raw] {
+                        .Pipe { left, right } => {
+                            match ast.nodes[right.raw] {
+                                .Iterate { optional } => rev.push(.Each { optional }),
+                                _ => {
+                                    let .Some(pair) = simple_step(ast, right) else { break }
+                                    let (step, optional) = move pair
+                                    rev.push(.At { step, optional })
+                                },
+                            }
+                            target = left
+                        },
+                        .DynIndex { target: next, key, optional } => {
+                            let keys = std.buf.new<Value>()
+                            defer { drain_buf_iter(mut keys) }
+                            let k_err: Option<Fault> = try {
+                                eval_bound_into(mut ast, key, input_slot, mut keys)?
+                                .None
+                            } catch { err => .Some(err) }
+                            if k_err is .Some(err) {
+                                pending.push(SelWork.Fault(err))
+                            }
+                            if keys.len() == 0u64 {
+                                complete = false
+                                break
+                            }
+                            while keys.len() > 1u64 {
+                                let branch = rev.clone()
+                                let kv = keys.pop()
+                                branch.push(.At { step: dynamic_step(kv), optional })
+                                drop_value_iter(move kv)
+                                pending.push(SelWork.Chain(Selection { target: next, rev: move branch }))
+                            }
+                            let first_k = keys.pop()
+                            rev.push(.At { step: dynamic_step(first_k), optional })
+                            drop_value_iter(move first_k)
+                            target = next
+                            continue
+                        },
+                        .DynSlice { target: next, from, to, optional } => {
+                            let starts = std.buf.new<Value>()
+                            defer { drain_buf_iter(mut starts) }
+                            let f_err: Option<Fault> = match from {
+                                .Some(f_node) => try {
+                                    eval_bound_into(mut ast, f_node, input_slot, mut starts)?
+                                    .None
+                                } catch { err => .Some(err) },
+                                .None => { starts.push(.Null); .None },
+                            }
+                            let choices: Vec<Projection> = []
+                            let e_err: Option<Fault> = .None
+                            for si in 0..starts.len() {
+                                let ends = std.buf.new<Value>()
+                                defer { drain_buf_iter(mut ends) }
+                                let one_err: Option<Fault> = match to {
+                                    .Some(t_node) => try {
+                                        eval_bound_into(mut ast, t_node, input_slot, mut ends)?
+                                        .None
+                                    } catch { err => .Some(err) },
+                                    .None => { ends.push(.Null); .None },
+                                }
+                                for ei in 0..ends.len() {
+                                    choices.push(slice_projection(clone_value(starts.get(si)), clone_value(ends.get(ei)), optional))
+                                }
+                                if one_err is .Some(err) {
+                                    e_err = .Some(err)
+                                    break
+                                }
+                            }
+                            let slice_err: Option<Fault> = if e_err is .Some(err) { .Some(err) } else { f_err }
+                            if slice_err is .Some(err) {
+                                pending.push(SelWork.Fault(err))
+                            }
+                            if choices.len() == 0u64 {
+                                complete = false
+                                break
+                            }
+                            while choices.len() > 1u64 {
+                                let branch = rev.clone()
+                                branch.push(choices.items.pop())
+                                pending.push(SelWork.Chain(Selection { target: next, rev: move branch }))
+                            }
+                            rev.push(choices.items.pop())
+                            target = next
+                            continue
+                        },
+                        _ => break,
+                    }
+                }
+                if complete && !(ast.nodes[target.raw] is .DynIndex | .DynSlice) {
+                    let slot = ast.projections.len()
+                    ast.projections.push(ProjState { rev: move rev, next: target, to: .None, start_slot: 0u64, optional: false, input_slot })
+                    defer { ast.projections.truncate(slot) }
+                    let input = clone_value(ast.binds[input_slot])
+                    let next_conts = conts_prefix(
+                        Cont { id: target, env: ast.cur, kind: .Project { kind: .Apply, slot } },
+                        conts, at,
+                    )
+                    eval_stage_limited(mut ast, target, next_conts, 0u64, input, stop, mut sink)?
+                }
+            },
+        }
+    }
+}
+
+priv fn apply_projection_limited(
+    mut ast: Ast,
+    slot: u64,
+    move val: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let rev = ast.projections[slot].rev.clone()
+    let pending = std.buf.one(ProjBranch { at: rev.len(), value: move val })
+    defer {
+        while pending.len() > 0u64 {
+            let b = pending.pop()
+            drop_value_iter(move b.value)
+        }
+    }
+    while pending.len() != 0u64 {
+        if sink_reached(sink, stop) { return }
+        let branch = pending.pop()
+        let node = move branch.value
+        let i = branch.at
+        loop {
+            if i == 0u64 {
+                eval_pipe_owned_limited(mut ast, conts, at, move node, stop, mut sink)?
+                break
+            }
+            match rev[i - 1u64] {
+                .At { step, optional } => {
+                    let child = try { read_child(move node, step)? } catch {
+                        err => {
+                            if !optional { fail err }
+                            break
+                        },
+                    }
+                    node = move child
+                },
+                .Each { optional } => {
+                    if !optional {
+                        try { fail_iterate(node)? } catch {
+                            err => { drop_value_iter(move node); fail err },
+                        }
+                    }
+                    match move node {
+                        .List { items } => {
+                            while items.len() > 0u64 {
+                                pending.push(ProjBranch { at: i - 1u64, value: items.pop() })
+                            }
+                        },
+                        .Object(obj) => {
+                            let vs = move obj.values
+                            while vs.len() > 0u64 {
+                                pending.push(ProjBranch { at: i - 1u64, value: vs.pop() })
+                            }
+                        },
+                        other => drop_value_iter(move other),
+                    }
+                    break
+                },
+            }
+            i -= 1u64
+        }
+    }
+}
+
+priv fn eval_bound_into(
+    mut ast: Ast,
+    node: NodeId,
+    slot: u64,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let inp = std.mem.replace(mut ast.binds[slot], Value.Null)
+    let failed: Option<Fault> = try {
+        eval_into(mut ast, node, inp, mut out)?
+        .None
+    } catch { err => .Some(err) }
+    ast.binds[slot] = move inp
+    if failed is .Some(err) { fail err }
+}
+
+priv fn dynamic_slice_after_start(
+    mut ast: Ast,
+    slice_id: NodeId,
+    next: NodeId,
+    move start_v: Value,
+    to: Option<NodeId>,
+    optional: bool,
+    mut rev: Vec<Projection>,
+    input_slot: u64,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if !generated_arg(ast.flow, to) {
+        let ends = std.buf.new<Value>()
+        defer { drain_buf_iter(mut ends) }
+        match to {
+            .Some(t_node) => {
+                try { eval_bound_into(mut ast, t_node, input_slot, mut ends)? } catch {
+                    err => { drop_value_iter(move start_v); fail err },
+                }
+                if ends.len() == 0u64 {
+                    drop_value_iter(move start_v)
+                    return
+                }
+            },
+            .None => ends.push(.Null),
+        }
+        let saved_rev = rev.len()
+        defer { rev.truncate(saved_rev) }
+        rev.push(slice_projection(move start_v, ends.pop(), optional))
+        dynamic_peel_limited(mut ast, next, mut rev, input_slot, conts, at, stop, mut sink)?
+        return
+    }
+    let .Some(to_node) = to else {
+        drop_value_iter(move start_v)
+        return
+    }
+    if ast.products >= ast.max_depth {
+        drop_value_iter(move start_v)
+        fail runtime("recursion limit exceeded")
+    }
+    ast.products += 1u64
+    let start_slot = ast.binds.len()
+    ast.binds.push(move start_v)
+    let slot = ast.projections.len()
+    ast.projections.push(ProjState { rev: rev.clone(), next, to: .None, start_slot, optional, input_slot })
+    defer {
+        ast.projections.truncate(slot)
+        truncate_vec_values_iter(mut ast.binds, start_slot)
+        ast.products -= 1u64
+    }
+    let input = clone_value(ast.binds[input_slot])
+    let next_conts = conts_prefix(
+        Cont { id: slice_id, env: ast.cur, kind: .Project { kind: .SliceEnd, slot } },
+        conts, at,
+    )
+    eval_stage_limited(mut ast, to_node, next_conts, 0u64, input, stop, mut sink)?
+}
+
+priv fn dynamic_peel_limited(
+    mut ast: Ast,
+    start_target: NodeId,
+    mut rev: Vec<Projection>,
+    input_slot: u64,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let saved_rev = rev.len()
+    defer { rev.truncate(saved_rev) }
+    let target = start_target
+    loop {
+        if sink_reached(sink, stop) { return }
+        match ast.nodes[target.raw] {
+            .Pipe { left, right } => {
+                match ast.nodes[right.raw] {
+                    .Iterate { optional } => rev.push(.Each { optional }),
+                    _ => {
+                        let .Some(pair) = simple_step(ast, right) else { break }
+                        let (step, optional) = move pair
+                        rev.push(.At { step, optional })
+                    },
+                }
+                target = left
+            },
+            .DynIndex { target: next, key, optional } => {
+                if !multiple(ast.flow, key) {
+                    let k_buf = std.buf.new<Value>()
+                    defer { drain_buf_iter(mut k_buf) }
+                    eval_bound_into(mut ast, key, input_slot, mut k_buf)?
+                    if k_buf.len() == 0u64 { return }
+                    rev.push(.At { step: dynamic_step(k_buf.get(0u64)), optional })
+                    target = next
+                    continue
+                }
+                if ast.products >= 32u64 {
+                    dynamic_peel_iter_limited(mut ast, target, rev.clone(), input_slot, conts, at, stop, mut sink)?
+                    return
+                }
+                ast.products += 1u64
+                let slot = ast.projections.len()
+                ast.projections.push(ProjState { rev: rev.clone(), next, to: .None, start_slot: 0u64, optional, input_slot })
+                defer { ast.projections.truncate(slot); ast.products -= 1u64 }
+                let input = clone_value(ast.binds[input_slot])
+                let next_conts = conts_prefix(
+                    Cont { id: target, env: ast.cur, kind: .Project { kind: .Key, slot } },
+                    conts, at,
+                )
+                eval_stage_limited(mut ast, key, next_conts, 0u64, input, stop, mut sink)?
+                return
+            },
+            .DynSlice { target: next, from, to, optional } => {
+                if !generated_arg(ast.flow, from) && !generated_arg(ast.flow, to) {
+                    let starts = std.buf.new<Value>()
+                    defer { drain_buf_iter(mut starts) }
+                    match from {
+                        .Some(f_node) => {
+                            eval_bound_into(mut ast, f_node, input_slot, mut starts)?
+                            if starts.len() == 0u64 { return }
+                        },
+                        .None => starts.push(.Null),
+                    }
+                    let ends = std.buf.new<Value>()
+                    defer { drain_buf_iter(mut ends) }
+                    match to {
+                        .Some(t_node) => {
+                            eval_bound_into(mut ast, t_node, input_slot, mut ends)?
+                            if ends.len() == 0u64 { return }
+                        },
+                        .None => ends.push(.Null),
+                    }
+                    rev.push(slice_projection(starts.pop(), ends.pop(), optional))
+                    target = next
+                    continue
+                }
+                if ast.products >= 32u64 {
+                    dynamic_peel_iter_limited(mut ast, target, rev.clone(), input_slot, conts, at, stop, mut sink)?
+                    return
+                }
+                if !generated_arg(ast.flow, from) {
+                    let starts = std.buf.new<Value>()
+                    defer { drain_buf_iter(mut starts) }
+                    match from {
+                        .Some(f_node) => {
+                            eval_bound_into(mut ast, f_node, input_slot, mut starts)?
+                            if starts.len() == 0u64 { return }
+                        },
+                        .None => starts.push(.Null),
+                    }
+                    dynamic_slice_after_start(
+                        mut ast, target, next, starts.pop(), to, optional,
+                        mut rev, input_slot, conts, at, stop, mut sink,
+                    )?
+                    return
+                }
+                let .Some(from_node) = from else { return }
+                ast.products += 1u64
+                let slot = ast.projections.len()
+                ast.projections.push(ProjState { rev: rev.clone(), next, to, start_slot: 0u64, optional, input_slot })
+                defer { ast.projections.truncate(slot); ast.products -= 1u64 }
+                let input = clone_value(ast.binds[input_slot])
+                let next_conts = conts_prefix(
+                    Cont { id: target, env: ast.cur, kind: .Project { kind: .SliceStart, slot } },
+                    conts, at,
+                )
+                eval_stage_limited(mut ast, from_node, next_conts, 0u64, input, stop, mut sink)?
+                return
+            },
+            _ => break,
+        }
+    }
+    let slot = ast.projections.len()
+    ast.projections.push(ProjState { rev: rev.clone(), next: target, to: .None, start_slot: 0u64, optional: false, input_slot })
+    defer { ast.projections.truncate(slot) }
+    let input = clone_value(ast.binds[input_slot])
+    let next_conts = conts_prefix(
+        Cont { id: target, env: ast.cur, kind: .Project { kind: .Apply, slot } },
+        conts, at,
+    )
+    eval_stage_limited(mut ast, target, next_conts, 0u64, input, stop, mut sink)?
+}
+
+priv fn dynamic_limited(
+    mut ast: Ast,
+    id: NodeId,
+    input: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let input_slot = ast.binds.len()
+    ast.binds.push(clone_value(input))
+    defer { truncate_vec_values_iter(mut ast.binds, input_slot) }
+    let rev: Vec<Projection> = []
+    dynamic_peel_limited(mut ast, id, mut rev, input_slot, conts, at, stop, mut sink)?
+}
+
+priv fn run_project_cont(
+    mut ast: Ast,
+    cont_id: NodeId,
+    kind: ProjKind,
+    slot: u64,
+    move cur: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    match kind {
+        .Key => {
+            let rev = ast.projections[slot].rev.clone()
+            let next = ast.projections[slot].next
+            let optional = ast.projections[slot].optional
+            let input_slot = ast.projections[slot].input_slot
+            rev.push(.At { step: dynamic_step(cur), optional })
+            drop_value_iter(move cur)
+            dynamic_peel_limited(mut ast, next, mut rev, input_slot, conts, at, stop, mut sink)?
+        },
+        .SliceStart => {
+            let rev = ast.projections[slot].rev.clone()
+            let next = ast.projections[slot].next
+            let to = ast.projections[slot].to
+            let optional = ast.projections[slot].optional
+            let input_slot = ast.projections[slot].input_slot
+            dynamic_slice_after_start(
+                mut ast, cont_id, next, move cur, to, optional,
+                mut rev, input_slot, conts, at, stop, mut sink,
+            )?
+        },
+        .SliceEnd => {
+            let rev = ast.projections[slot].rev.clone()
+            let next = ast.projections[slot].next
+            let start_slot = ast.projections[slot].start_slot
+            let optional = ast.projections[slot].optional
+            let input_slot = ast.projections[slot].input_slot
+            rev.push(slice_projection(clone_value(ast.binds[start_slot]), move cur, optional))
+            dynamic_peel_limited(mut ast, next, mut rev, input_slot, conts, at, stop, mut sink)?
+        },
+        .Apply => {
+            apply_projection_limited(mut ast, slot, move cur, conts, at, stop, mut sink)?
+        },
+    }
+}
+
 priv fn bracket_choices(
     mut ast: Ast, id: NodeId, input: Value,
 ) -> Vec<Projection> needs { QueryHost } fails { Fault } {

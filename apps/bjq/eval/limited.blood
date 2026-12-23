@@ -268,8 +268,20 @@ priv enum ContKind {
     /// One row of a streamed `JOIN`: pairs it with `ast.binds[slot]` (the index object) and runs
     /// `join_expr` (or emits the pair) into the rest of the pipe.
     JoinRow { slot: u64, idx_expr: NodeId, join_expr: Option<NodeId> },
+    /// One index value of a streamed `JOIN($idx; ...)` when `$idx` is a generator.
+    JoinIdx { in_slot: u64 },
     /// Resumes a suspended path generator sub-operand for one yielded value.
     PathOperand { slot: u64 },
+    /// Streams dynamic index / slice operands and projections.
+    Project { kind: ProjKind, slot: u64 },
+    /// Streams initial values of `reduce` when `init` is a generator.
+    ReduceInit { slot: u64 },
+    /// Streams initial values of `foreach` when `init` is a generator.
+    ForeachInit { slot: u64 },
+    /// Streams each updated state of `foreach` when `update` is a generator.
+    ForeachExtract { fold: u64, extract: Option<NodeId> },
+    /// Streams computed object keys in a destructuring pattern `{($gen): $v}`.
+    PatKey { slot: u64 },
 }
 
 /// Every step of a pipe chain paired with the lexical frame it is written in.
@@ -674,6 +686,63 @@ priv fn eval_pipe_owned_limited(
                 }
                 ast.cur = prev
                 if failed is Option.Some(err) { fail err }
+                return
+            },
+            ContKind.JoinIdx { in_slot } => {
+                defer { ast.cur = prev }
+                let (b, c, d): (NodeId, Option<NodeId>, Option<NodeId>) = match ast.nodes[cont.id.raw] {
+                    Node.Call2 { b, .. } => (b, .None, .None),
+                    Node.Call3 { b, c, .. } => (b, .Some(c), .None),
+                    Node.Call4 { b, c, d, .. } => (b, .Some(c), .Some(d)),
+                    _ => fail runtime("internal: JOIN arguments"),
+                }
+                let orig = std.mem.replace(mut ast.binds[in_slot], Value.Null)
+                let failed: Option<Fault> = try {
+                    run_join_index_limited(mut ast, b, c, d, orig, move cur, conts, cur_at + 1u64, stop, mut sink)?
+                    .None
+                } catch { err => .Some(err) }
+                ast.binds[in_slot] = move orig
+                if failed is .Some(err) { fail err }
+                return
+            },
+            ContKind.Project { kind, slot } => {
+                defer { ast.cur = prev }
+                run_project_cont(mut ast, cont.id, kind, slot, move cur, conts, cur_at + 1u64, stop, mut sink)?
+                return
+            },
+            ContKind.ReduceInit { slot } => {
+                defer { ast.cur = prev }
+                let .Reduce { expr, .. } = ast.nodes[cont.id.raw] else { fail runtime("Invalid reduce") }
+                let orig = std.mem.replace(mut ast.binds[slot], Value.Null)
+                let res: Result<Value, Fault> = try {
+                    .Ok(reduce_one_init(mut ast, cont.id, expr, orig, move cur)?)
+                } catch { err => .Err(err) }
+                ast.binds[slot] = move orig
+                match move res {
+                    .Ok(next_v) => { cur = move next_v; cur_at += 1u64 },
+                    .Err(err) => fail err,
+                }
+            },
+            ContKind.ForeachInit { slot } => {
+                defer { ast.cur = prev }
+                let .Foreach { expr, .. } = ast.nodes[cont.id.raw] else { fail runtime("Invalid foreach") }
+                let orig = std.mem.replace(mut ast.binds[slot], Value.Null)
+                let failed: Option<Fault> = try {
+                    foreach_one_init_limited(mut ast, cont.id, expr, orig, move cur, conts, cur_at + 1u64, stop, mut sink)?
+                    .None
+                } catch { err => .Some(err) }
+                ast.binds[slot] = move orig
+                if failed is .Some(err) { fail err }
+                return
+            },
+            ContKind.ForeachExtract { fold, extract } => {
+                defer { ast.cur = prev }
+                run_foreach_extract_limited(mut ast, fold, extract, move cur, conts, cur_at + 1u64, stop, mut sink)?
+                return
+            },
+            ContKind.PatKey { slot } => {
+                defer { ast.cur = prev }
+                run_pat_key_limited(mut ast, slot, cur, conts, cur_at + 1u64, stop, mut sink)?
                 return
             },
             ContKind.PathOperand { slot } => {

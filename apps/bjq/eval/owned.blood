@@ -238,6 +238,10 @@ priv fn eval_owned_into(mut ast: Ast, id: NodeId, move input: Value, mut out: bu
 priv fn eval_if_owned_into(mut ast: Ast, start: NodeId, move input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
     let cur: NodeId = start
     loop {
+        if ast.flow[cur.raw] is .Product {
+            eval_limited_drop_owned(mut ast, cur, move input, mut out)?
+            return
+        }
         match ast.nodes[cur.raw] {
             Node.If { cond, then, els } => {
                 let conds: buf<Value> = std.buf.new<Value>()
@@ -290,7 +294,7 @@ priv fn eval_bind_owned_into(
         eval_owned_into(mut ast, body, move input, mut out)?
         return
     }
-    if multiple(ast.flow, expr) || pattern_count(pattern) > 1 {
+    if multiple(ast.flow, expr) || pattern_count(pattern) > 1 || pattern_multiple(ast.flow, pattern) {
         eval_limited_drop_owned(mut ast, id, move input, mut out)?
         return
     }

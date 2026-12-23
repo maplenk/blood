@@ -281,18 +281,13 @@ priv fn walk_deep(
     if res is .Some(err) { fail err }
 }
 
-priv fn walk_into_at(
+priv fn walk_rebuild_shallow(
     mut ast: Ast,
     f: NodeId,
     v: Value,
     depth: u64,
-    mut out: buf<Value>,
-) needs { QueryHost } fails { Fault } {
-    if depth >= FAST_WALK_DEPTH {
-        walk_deep(mut ast, f, clone_value(v), mut out)?;
-        return
-    }
-    let rebuilt: Value = match v {
+) -> Value needs { QueryHost } fails { Fault } {
+    match v {
         Value.Object(JsonObj { keys, values, .. }) => {
             let acc: ObjAccum = ObjAccum.new();
             for i in 0..keys.len() {
@@ -326,8 +321,41 @@ priv fn walk_into_at(
             guard_container_depth(mut ast, Value.List { items: move res }, 1)?
         },
         other => clone_value(other),
-    };
+    }
+}
+
+priv fn walk_into_at(
+    mut ast: Ast,
+    f: NodeId,
+    v: Value,
+    depth: u64,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    if depth >= FAST_WALK_DEPTH {
+        walk_deep(mut ast, f, clone_value(v), mut out)?;
+        return
+    }
+    let rebuilt: Value = walk_rebuild_shallow(mut ast, f, v, depth)?;
     eval_owned_into(mut ast, f, move rebuilt, mut out)?
+}
+
+priv fn walk_limited(
+    mut ast: Ast,
+    id: NodeId,
+    f: NodeId,
+    v: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if has_depth_at_least(v, FAST_WALK_DEPTH) {
+        forward_whole(mut ast, id, conts, at, v, stop, mut sink)?;
+        return
+    }
+    let rebuilt: Value = walk_rebuild_shallow(mut ast, f, v, 0)?;
+    defer { drop_value_iter(move rebuilt) }
+    eval_stage_limited(mut ast, f, conts, at, rebuilt, stop, mut sink)?
 }
 
 priv fn walk_into(
